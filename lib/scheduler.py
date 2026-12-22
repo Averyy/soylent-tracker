@@ -6,7 +6,7 @@ configurable intervals, logging errors without crashing.
 
 Thread model:
   - 2 long-lived threads (soylent + amazon) on a dedicated executor
-  - Soylent checker internally spawns 4 short-lived threads for page-qty fetching
+  - Soylent checker internally spawns 4 short-lived threads for product-page fetching
   - These are isolated from FastAPI's default executor for sync route handlers
 """
 

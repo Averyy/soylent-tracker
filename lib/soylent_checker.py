@@ -38,6 +38,10 @@ ETAG_FILE = str(SHOPIFY_ETAG_FILE)
 FULL_PAGE_CHECK_INTERVAL = int(os.environ.get("SOYLENT_FULL_CHECK_INTERVAL", 600))
 _last_full_check = 0.0  # monotonic ts of the last full page pass (module-lived)
 
+MAX_PAGE_RECHECKS = 3
+_recheck_keys: set[str] = set()
+_rechecks_left = 0
+
 
 def load_etag() -> str | None:
     """Load saved ETag from previous request."""
@@ -116,13 +120,17 @@ def fetch_products(client: HttpClient, force_full: bool = False) -> dict | str |
 # Subscriber-only waitlist: the API reports stock, but the page replaces the
 # buy button with an email signup ("due to high demand, we're prioritizing
 # current inventory for our subscribers"). The block is rendered server-side
-# only when the product is in this state — check the theme class and the
-# message text in case either changes.
-_WAITLIST_MARKERS = ('class="alternative-products"', "prioritizing current inventory")
+# and is shared with plain sold-out products, so it only means "waitlisted" on
+# a product the API calls available. See "Waitlist markers" in CLAUDE.md.
+_WAITLIST_MARKERS = (
+    "<soylent-out-of-stock",
+    'class="alternative-products"',
+    "prioritizing current inventory",
+)
 
 
 def _parse_waitlist(html: str) -> bool:
-    """Detect the subscriber-only waitlist block on a product page."""
+    """Detect the email-signup block that replaces the buy button on a product page."""
     return any(marker in html for marker in _WAITLIST_MARKERS)
 
 
@@ -171,14 +179,14 @@ def _batch_fetch_waitlist(tasks: list[tuple[int, str, str | None]]) -> dict[int,
 
 def check_products() -> list[dict]:
     """Main check loop. Returns list of changes detected."""
-    global _last_full_check
+    global _last_full_check, _recheck_keys, _rechecks_left
     changes = []
 
     with HttpClient() as client:
         # Periodically bypass the ETag so the page-derived waitlist override
         # gets re-detected even while products.json is unchanged.
         now_ts = time.monotonic()
-        force_full = (now_ts - _last_full_check) >= FULL_PAGE_CHECK_INTERVAL
+        force_full = bool(_recheck_keys) or (now_ts - _last_full_check) >= FULL_PAGE_CHECK_INTERVAL
         data = fetch_products(client, force_full=force_full)
         if data is _NOT_MODIFIED:
             # Server confirmed our cached data is current — a successful check.
@@ -193,6 +201,10 @@ def check_products() -> list[dict]:
 
         # Reached full processing (page pass runs below) — reset the timer.
         _last_full_check = now_ts
+        rechecking, _recheck_keys = _recheck_keys, set()
+        if not rechecking:
+            _rechecks_left = MAX_PAGE_RECHECKS
+        unresolved_keys: set[str] = set()
 
         products = data.get("products", [])
         log.info(f"Fetched {len(products)} products from soylent.ca")
@@ -294,11 +306,14 @@ def check_products() -> list[dict]:
                 # API flip an unavailable product back to available and fire a
                 # spurious "back in stock" notification. Real restocks that
                 # coincide with a fetch failure are delayed one cycle, not lost.
+                prev = state.get(key)
                 if key in failed_fetch_keys:
-                    prev = state.get(key)
+                    unresolved_keys.add(key)
                     if prev is not None:
                         available = prev.get("available", available)
                         waitlisted = bool(prev.get("waitlisted"))
+                elif waitlisted and (key in rechecking or not (prev or {}).get("waitlisted")):
+                    unresolved_keys.add(key)
 
                 change = update_product(
                     state, key, available,
@@ -328,6 +343,12 @@ def check_products() -> list[dict]:
                     changes.append(change)
                     log.info(f"CHANGE: {title} -> {'AVAILABLE' if available else 'UNAVAILABLE'}"
                              + (f" ({inventory_qty:,} units)" if inventory_qty else ""))
+
+        if unresolved_keys and _rechecks_left > 0:
+            _rechecks_left -= 1
+            _recheck_keys = unresolved_keys
+            log.info(f"Rechecking {len(unresolved_keys)} unresolved page(s) next cycle "
+                     f"({_rechecks_left} rechecks left after that)")
 
         # Record history outside the state lock (single write for all changes)
         record_changes([

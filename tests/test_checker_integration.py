@@ -39,6 +39,7 @@ def _redirect_files(monkeypatch, tmp_path):
     # Reset the periodic-full-check timer so each test's first check forces a
     # full page pass deterministically (module global persists across tests).
     monkeypatch.setattr(shopify_mod, "_last_full_check", 0.0)
+    monkeypatch.setattr(shopify_mod, "_recheck_keys", set())
     monkeypatch.setattr(shopify_mod, "fetch_inventory", lambda client: {})
 
     users_file.write_text("[]")
@@ -416,6 +417,70 @@ def test_shopify_history_recorded(mock_notify, MockClient, tmp_path):
     assert history[0]["product_key"] == "shopify-ca:1"
     assert history[0]["available"] is True
     assert history[0]["source"] == "soylent.ca"
+
+
+class _FakeStore:
+    """soylent.ca with one restocked product: an ETag-aware products.json plus its page."""
+
+    BUYABLE = (200, '<button name="add">Add to cart</button>')
+    BLOCKED = (200, '<soylent-out-of-stock class="soylent-oos">')
+    BROKEN = (503, "")
+
+    def __init__(self, page):
+        self.page = page
+        self.page_hits = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+    def fetch(self, url, headers=None):
+        if "products.json" in url:
+            if (headers or {}).get("If-None-Match") == "v2":
+                return _mock_resp("", status_code=304)
+            return _shopify_resp([_make_product(available=True)], headers={"etag": "v2"})
+        self.page_hits += 1
+        status, html = self.page
+        return _mock_resp(html, status_code=status)
+
+
+@pytest.fixture
+def run_minutes(monkeypatch):
+    import lib.soylent_checker as mod
+    from lib.state import locked_state
+
+    clock = SimpleNamespace(now=10_000.0)
+    monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=lambda s: None))
+    with locked_state() as state:
+        state["shopify-ca:1"] = {"available": False, "title": "Test"}
+
+    def run(store, minutes):
+        monkeypatch.setattr(mod, "HttpClient", lambda: store)
+        changes = []
+        for _ in range(minutes):
+            changes += mod.check_products()
+            clock.now += 60
+        return changes
+
+    return run
+
+
+@pytest.mark.parametrize("first_page", [_FakeStore.BROKEN, _FakeStore.BLOCKED])
+def test_shopify_restock_alerts_on_next_check_after_unreadable_or_blocked_page(run_minutes, first_page):
+    store = _FakeStore(first_page)
+    assert run_minutes(store, 1) == []
+
+    store.page = _FakeStore.BUYABLE
+    assert [c["available"] for c in run_minutes(store, 1)] == [True]
+
+
+@pytest.mark.parametrize("page", [_FakeStore.BROKEN, _FakeStore.BLOCKED])
+def test_shopify_page_rechecks_are_capped(run_minutes, page):
+    store = _FakeStore(page)
+    assert run_minutes(store, 10) == []
+    assert store.page_hits == 4
 
 
 # ── Amazon checker tests ──

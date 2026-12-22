@@ -1,41 +1,16 @@
 # TODO
 
-## Switch soylent.ca stock counts to the Rebuy feed
+## Confirm waitlist detection on soylent.ca's new theme
 
-**Status:** implemented 2026-12-22 in `lib/rebuy.py`. The feed
-also listed sold-out products (12 products, 21 variants), so its coverage is
-wider than described below.
+Detection matches the Horizon theme's `<soylent-out-of-stock>` block, which was
+only observed on plain sold-out products (2026-12-22). The old theme used one
+block for both sold-out and subscribers-only, so the new one probably does too,
+but no product has been waitlisted since the theme changed. Strawberry is the
+likeliest first case: it was subscribers-only on 2026-12-01.
 
-The page-scrape approach for soylent.ca inventory counts is **deprecated**.
-`_parse_page_qty()` in `lib/soylent_checker.py` (the `gsf_conversion_data` /
-`inventoryQty` scrape) now returns `None` for every product because the store's
-current theme no longer embeds a per-variant quantity in the product page HTML,
-so the dashboard, SMS qty, and stock-threshold auto-unsubscribe all lost their
-number.
-
-**New source: the Rebuy feed** (Rebuy is an app installed on the store, so its
-public feed carries the real per-variant inventory).
-
-- Endpoint: `https://rebuyengine.com/api/v1/products/top_sellers?key=<KEY>&limit=50`
-- Key: read from the store's own script,
-  `https://cdn.rebuyengine.com/onsite/js/rebuy.js?shop=soylent-ca-prod.myshopify.com`
-  (JSON field `"api_key"`). Re-read it from there if a hardcoded key stops working.
-- Response: `data[].variants[].{id, inventory_quantity, inventory_policy}`. Match
-  `inventory_quantity` onto our variant keys by Shopify variant id.
-
-Integration requirements:
-
-- **soylent.ca availability stays the source of truth** for in/out-of-stock;
-  Rebuy supplies only the numeric count. If a variant is absent from the feed or
-  the fetch fails, leave the count blank and still emit alerts. Do NOT treat
-  "absent from feed" as out of stock.
-- The feed is a "top sellers" ranking and currently returns only the ~12
-  products that have an available variant; coverage is not guaranteed.
-- Ignore counts `<= 0` for bundles and gift cards (they report available with
-  zero/negative inventory).
-- Observed freshness lag ~8 min behind Shopify, fine for the check cadence.
-- Restores: dashboard unit counts, qty in SMS alerts, and the `>` threshold
-  auto-unsubscribe in `lib/notifications.py`.
+When a product is next subscribers-only, check that the dashboard shows
+"Subscribers Only" and that no SMS went out. If it shows "In Stock" instead,
+save the page HTML and update `_WAITLIST_MARKERS` in `lib/soylent_checker.py`.
 
 ## Wallpaper engine regression harness in CI
 

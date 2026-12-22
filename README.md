@@ -19,6 +19,7 @@ lib/
   state.py                   state.json read/write with file locking
   users.py                   users.json management
   soylent_checker.py         Shopify stock checker (soylent.ca)
+  rebuy.py                   soylent.ca stock counts (Rebuy feed)
   amazon_checker.py          Amazon.ca stock checker
   scheduler.py               background checker scheduler
   registry.py                product classification + display names
@@ -81,6 +82,14 @@ docker compose pull && docker compose up -d   # update
 Requires a `.env` with `ADMIN_PHONE`, `TWILIO_ACCOUNT_SID`, `TWILIO_API_KEY`, `TWILIO_API_SECRET`, and `TWILIO_FROM`.
 
 Checker intervals are configurable via env vars: `SOYLENT_CHECK_INTERVAL` (default 60s) and `AMAZON_CHECK_INTERVAL` (default 1200s). Set to 0 to disable. `SOYLENT_FULL_CHECK_INTERVAL` (default 600s) bounds how often the soylent checker bypasses its ETag to re-run product-page waitlist detection and refresh stock counts from the Rebuy feed, which the conditional `products.json` fetch would otherwise skip on a 304.
+
+### How soylent.ca stock is decided
+
+1. `products.json` says whether a product is available.
+2. Each available product's page is checked for the email-signup block that replaces the buy button. If it's there, the product shows as "Subscribers Only" and no alert is sent.
+3. Unit counts come from the Rebuy feed. They appear on the site and in SMS alerts, and an alert for more than `UNSUB_STOCK_THRESHOLD` units (default 100) unsubscribes the recipient from that product. Counts never decide availability: if one is missing, the alert still goes out and says "quantity unknown".
+
+If a page can't be read, or first shows the signup block on an available product, it is rechecked on the next cycles (up to 3) before waiting for the next full check.
 
 ### Security Hardening
 

@@ -10,7 +10,6 @@ Run on a schedule via Docker or cron.
 import logging
 import os
 import random
-import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -21,6 +20,7 @@ from .config import SHOPIFY_ETAG_FILE, SOURCE_SHOPIFY_CA
 from .history import record_changes
 from .http_client import HttpClient
 from .notifications import notify_changes
+from .rebuy import fetch_inventory
 from .registry import no_expand
 from .users import load_users
 from .state import locked_state, update_product
@@ -30,10 +30,10 @@ log = logging.getLogger(__name__)
 PRODUCTS_URL = "https://soylent.ca/products.json?limit=250"
 ETAG_FILE = str(SHOPIFY_ETAG_FILE)
 
-# Availability overrides (waitlist, qty<=0) come from PRODUCT PAGES, which the
+# The waitlist availability override comes from PRODUCT PAGES, which the
 # ETag-conditional products.json fetch skips on a 304. Since page state can
 # change without products.json changing, force a full page pass (bypassing the
-# ETag) at least this often so those overrides can't go stale. Set via
+# ETag) at least this often so the override can't go stale. Set via
 # SOYLENT_FULL_CHECK_INTERVAL (seconds); default 10 min.
 FULL_PAGE_CHECK_INTERVAL = int(os.environ.get("SOYLENT_FULL_CHECK_INTERVAL", 600))
 _last_full_check = 0.0  # monotonic ts of the last full page pass (module-lived)
@@ -113,22 +113,6 @@ def fetch_products(client: HttpClient, force_full: bool = False) -> dict | str |
         return None
 
 
-def _parse_page_qty(html: str) -> int | None:
-    """Extract inventory quantity from product page HTML.
-
-    Checks two sources (in order):
-    1. gsf_conversion_data quantity — present on all product pages
-    2. inventoryQty — present on some products with Shopify inventory tracking
-    """
-    match = re.search(r'gsf_conversion_data\b.*?quantity\s*:\s*"(-?\d+)"', html)
-    if match:
-        return int(match.group(1))
-    match = re.search(r'"inventoryQty":\s*(\d+)', html)
-    if match:
-        return int(match.group(1))
-    return None
-
-
 # Subscriber-only waitlist: the API reports stock, but the page replaces the
 # buy button with an email signup ("due to high demand, we're prioritizing
 # current inventory for our subscribers"). The block is rendered server-side
@@ -142,17 +126,17 @@ def _parse_waitlist(html: str) -> bool:
     return any(marker in html for marker in _WAITLIST_MARKERS)
 
 
-_PAGE_QTY_WORKERS = 4
+_PAGE_WORKERS = 4
 
 
-def _fetch_qty_task(args: tuple) -> tuple[int, int | None, bool, bool]:
-    """Thread pool worker: fetch one product page's inventory quantity.
+def _fetch_waitlist_task(args: tuple) -> tuple[int, bool, bool]:
+    """Thread pool worker: read one product page's waitlist state.
 
     Uses its own HttpClient since wafer SyncSession is not thread-safe.
-    Returns (index, quantity, waitlisted, fetched). `fetched` is False when the
-    page could not be read (non-200, challenge, timeout) — the caller must NOT
-    treat that as "confirmed not waitlisted"/"confirmed no stock", or a
-    transient failure would clear a real override and fire a spurious change.
+    Returns (index, waitlisted, fetched). `fetched` is False when the page
+    could not be read (non-200, challenge, timeout) — the caller must NOT
+    treat that as "confirmed not waitlisted", or a transient failure would
+    clear a real override and fire a spurious change.
     """
     idx, handle, variant_id = args
     time.sleep(random.uniform(0.3, 1.5))
@@ -164,28 +148,24 @@ def _fetch_qty_task(args: tuple) -> tuple[int, int | None, bool, bool]:
             result = client.fetch(url)
             if result.status_code != 200:
                 log.warning(f"Page fetch for {handle} returned HTTP {result.status_code}")
-                return idx, None, False, False
-            html = result.text
-            return idx, _parse_page_qty(html), _parse_waitlist(html), True
+                return idx, False, False
+            return idx, _parse_waitlist(result.text), True
     except wafer.ChallengeDetected as e:
         log.warning(f"Page fetch for {handle} hit {e.challenge_type} challenge")
-        return idx, None, False, False
-    except wafer.WaferError as e:
-        log.warning(f"Page fetch for {handle} failed: {type(e).__name__}: {e}")
-        return idx, None, False, False
+        return idx, False, False
     except Exception as e:
-        log.warning(f"Failed to fetch inventory for {handle}: {type(e).__name__}: {e}")
-        return idx, None, False, False
+        log.warning(f"Page fetch for {handle} failed: {type(e).__name__}: {e}")
+        return idx, False, False
 
 
-def _batch_fetch_quantities(tasks: list[tuple[int, str, str | None]]) -> dict[int, tuple[int | None, bool, bool]]:
-    """Fetch page quantities in parallel. Returns {index: (quantity, waitlisted, fetched)}."""
+def _batch_fetch_waitlist(tasks: list[tuple[int, str, str | None]]) -> dict[int, tuple[bool, bool]]:
+    """Fetch product pages in parallel. Returns {index: (waitlisted, fetched)}."""
     if not tasks:
         return {}
     results = {}
-    with ThreadPoolExecutor(max_workers=_PAGE_QTY_WORKERS) as pool:
-        for idx, qty, waitlisted, fetched in pool.map(_fetch_qty_task, tasks):
-            results[idx] = (qty, waitlisted, fetched)
+    with ThreadPoolExecutor(max_workers=_PAGE_WORKERS) as pool:
+        for idx, waitlisted, fetched in pool.map(_fetch_waitlist_task, tasks):
+            results[idx] = (waitlisted, fetched)
     return results
 
 
@@ -195,8 +175,8 @@ def check_products() -> list[dict]:
     changes = []
 
     with HttpClient() as client:
-        # Periodically bypass the ETag so page-derived overrides (waitlist,
-        # qty<=0) get re-detected even while products.json is unchanged.
+        # Periodically bypass the ETag so the page-derived waitlist override
+        # gets re-detected even while products.json is unchanged.
         now_ts = time.monotonic()
         force_full = (now_ts - _last_full_check) >= FULL_PAGE_CHECK_INTERVAL
         data = fetch_products(client, force_full=force_full)
@@ -217,9 +197,10 @@ def check_products() -> list[dict]:
         products = data.get("products", [])
         log.info(f"Fetched {len(products)} products from soylent.ca")
 
-        # Build product entries, collecting page-qty fetch tasks for parallel execution
+        # Build product entries, collecting page fetch tasks for parallel execution
         results = []  # (key, available, title, handle, product_type, inventory_qty, price, waitlisted)
-        qty_tasks = []  # (result_index, handle, variant_id)
+        page_tasks = []  # (result_index, handle, variant_id)
+        count_variants = {}
         multi_variant_parent_keys = []  # parent keys to remove when expanding into variants
         for product in products:
             handle = product.get("handle", "")
@@ -246,7 +227,8 @@ def check_products() -> list[dict]:
                     idx = len(results)
                     results.append([key, available, variant_title, handle, product_type, None, price, False])
                     if available:
-                        qty_tasks.append((idx, handle, str(v["id"])))
+                        page_tasks.append((idx, handle, str(v["id"])))
+                        count_variants[idx] = [v["id"]]
                 continue
 
             if not variants:
@@ -255,26 +237,23 @@ def check_products() -> list[dict]:
             available = any(v.get("available", False) for v in variants)
             price = variants[0].get("price")
 
-            # Cross-check: products.json can lie about availability when
-            # inventory_management is null (e.g. ReCharge bundles). Scrape
-            # the product page for the real quantity if the API says available.
             # Skip digital products (gift cards) which don't require shipping.
             is_physical = any(v.get("requires_shipping", True) for v in variants)
             idx = len(results)
             results.append([parent_key, available, title, handle, product_type, None, price, False])
             if available and is_physical:
-                qty_tasks.append((idx, handle, None))
+                page_tasks.append((idx, handle, None))
+                count_variants[idx] = [v["id"] for v in variants if v.get("available", False)]
 
-        # Fetch page quantities in parallel (slow network I/O)
+        # Fetch product pages in parallel (slow network I/O)
         # Keys whose page fetch was attempted but failed: their availability and
         # waitlist state are UNKNOWN this cycle, so we must fall back to prior
-        # state rather than the raw API (which doesn't know about qty=0 or the
+        # state rather than the raw API (which doesn't know about the
         # subscriber-only theme gate). Applied under the state lock below.
         failed_fetch_keys: set[str] = set()
-        if qty_tasks:
-            log.info(f"Fetching {len(qty_tasks)} page quantities ({_PAGE_QTY_WORKERS} workers)...")
-            qty_map = _batch_fetch_quantities(qty_tasks)
-            for idx, (inventory_qty, waitlisted, fetched) in qty_map.items():
+        if page_tasks:
+            log.info(f"Fetching {len(page_tasks)} product pages ({_PAGE_WORKERS} workers)...")
+            for idx, (waitlisted, fetched) in _batch_fetch_waitlist(page_tasks).items():
                 title = results[idx][2]
                 if not fetched:
                     # Don't trust the raw API over prior page-derived state on a
@@ -282,16 +261,15 @@ def check_products() -> list[dict]:
                     # prior state is restored in the state-lock loop.
                     failed_fetch_keys.add(results[idx][0])
                     continue
-                results[idx][5] = inventory_qty
                 results[idx][7] = waitlisted
-                if inventory_qty is not None and inventory_qty <= 0:
-                    log.info(f"Overriding {title}: API says available but "
-                             f"page quantity is {inventory_qty}")
-                    results[idx][1] = False
                 if waitlisted and results[idx][1]:
                     log.info(f"Overriding {title}: API says available but page "
                              f"shows subscriber-only waitlist")
                     results[idx][1] = False
+
+            inventory = fetch_inventory(client)
+            for idx, variant_ids in count_variants.items():
+                results[idx][5] = sum(inventory.get(vid, 0) for vid in variant_ids) or None
 
         # Lock state only for the quick read-modify-write
         with locked_state() as state:
@@ -311,7 +289,7 @@ def check_products() -> list[dict]:
             for key, available, title, handle, product_type, inventory_qty, price, waitlisted in results:
                 # Page fetch failed this cycle: we have NO reliable new signal for
                 # this product (the raw API "available" is exactly what the page
-                # check exists to verify — it stays True for waitlisted and qty<=0
+                # check exists to verify — it stays True for waitlisted
                 # products). Keep the last determination rather than letting the
                 # API flip an unavailable product back to available and fire a
                 # spurious "back in stock" notification. Real restocks that
@@ -321,8 +299,6 @@ def check_products() -> list[dict]:
                     if prev is not None:
                         available = prev.get("available", available)
                         waitlisted = bool(prev.get("waitlisted"))
-                        if inventory_qty is None:
-                            inventory_qty = prev.get("inventory_qty")
 
                 change = update_product(
                     state, key, available,
@@ -331,8 +307,10 @@ def check_products() -> list[dict]:
                 )
 
                 # Update inventory_qty: set when known, clear when unknown or unavailable
+                if not (available or waitlisted):
+                    inventory_qty = None
                 if key in state:
-                    if inventory_qty is not None and inventory_qty > 0:
+                    if inventory_qty:
                         state[key]["inventory_qty"] = inventory_qty
                     else:
                         state[key].pop("inventory_qty", None)
@@ -343,7 +321,7 @@ def check_products() -> list[dict]:
                         state[key].pop("waitlisted", None)
 
                 if change:
-                    if inventory_qty is not None and inventory_qty > 0:
+                    if inventory_qty:
                         change["inventory_qty"] = inventory_qty
 
                     change["title"] = title

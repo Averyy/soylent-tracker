@@ -11,7 +11,7 @@ from lib.notifications import format_notification, notify_changes
 def test_single_product_notification():
     changes = [{"key": "shopify-ca:123", "title": "Test Product", "available": True}]
     msg = format_notification(changes)
-    assert "Test Product in stock" in msg
+    assert "Test Product back in stock (quantity unknown):" in msg
     assert "soylent.ca/products/123" in msg
 
 
@@ -38,7 +38,7 @@ def test_single_product_no_stock():
     changes = [{"key": "amazon-ca:B123", "title": "Test", "available": True}]
     msg = format_notification(changes, unsub_keys=set())
     assert "available)" not in msg
-    assert "Unknown stock" in msg
+    assert "Test back in stock (quantity unknown):" in msg
 
 
 def test_multiple_products_listed():
@@ -53,16 +53,15 @@ def test_multiple_products_listed():
 
 
 def test_multiple_products_stock_per_line():
-    """Each product line shows its own stock prefix; no-stock products have no prefix."""
+    """Each product line shows its own stock count, or says the quantity is unknown."""
     changes = [
         {"key": "shopify-ca:1", "title": "Soylent drink (chocolate)", "available": True, "inventory_qty": 12},
         {"key": "amazon-ca:B123", "title": "Soylent powder (original)", "available": True},
     ]
     msg = format_notification(changes, unsub_keys=set())
     assert "12x Soylent drink (chocolate)" in msg
-    assert "Soylent powder (original)" in msg
-    # No "x " prefix for the product without stock
-    assert "x Soylent powder" not in msg
+    assert "\nSoylent powder (original) - quantity unknown\n" in msg
+    assert "low inventory" not in msg
 
 
 def test_multiple_different_types():
@@ -94,7 +93,7 @@ def test_unknown_stock_watching_message():
     """Single product with no stock info shows unknown watching message."""
     changes = [{"key": "amazon-ca:B123", "title": "Test", "available": True}]
     msg = format_notification(changes, unsub_keys=set())
-    assert "Unknown stock, we'll keep watching." in msg
+    assert "We'll keep watching." in msg
 
 
 def test_mixed_unsub_message():

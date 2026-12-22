@@ -19,12 +19,10 @@ Same approach as Canada. `GET soylent.com/products.json?limit=250` returns 78 pr
 | Shopify domain | soylent-prod.myshopify.com |
 | Products | 78 |
 
-Endpoint, caching, and rate limits work identically to soylent.ca. Inventory extraction differs slightly:
+Endpoint, caching, and rate limits work identically to soylent.ca. Inventory extraction differs:
 
-- **soylent.ca** has both `gsf_conversion_data` (third-party conversion tracking app) and `inventoryQty` (Shopify-native) — they report the same numbers
-- **soylent.com** only has `inventoryQty` — no `gsf_conversion_data`
-
-The existing `_parse_page_qty` parser already handles this (checks gsf first, falls back to inventoryQty), so no code changes needed.
+- **soylent.ca** counts come from the Rebuy feed (`lib/rebuy.py`), since its theme no longer embeds quantities in product pages
+- **soylent.com** embedded `"inventoryQty":<n>` in product pages when last checked. Nothing in the codebase parses that any more, so re-check the page and add a parser, or use Rebuy if that store runs it
 
 ### Amazon.com ASINs - Complete Meal RTD
 

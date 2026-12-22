@@ -131,11 +131,11 @@ TRACKER_URL = os.environ.get("TRACKER_URL", "https://soylent.dev/buy")
 MANAGE_URL = os.environ.get("MANAGE_URL", "https://soylent.dev/tracker")
 
 
-def _stock_suffix(qty: int | None) -> str:
-    """Return ' (N available)' if qty is known, else empty string."""
+def _stock_phrase(qty: int | None) -> str:
+    """Return the stock phrase for a single-product alert."""
     if qty is not None and qty > 0:
-        return f" ({qty} available)"
-    return ""
+        return f"in stock ({qty} available)"
+    return "back in stock (quantity unknown)"
 
 
 def _footer(restocked: list[dict], unsub_keys: set[str]) -> str:
@@ -148,7 +148,7 @@ def _footer(restocked: list[dict], unsub_keys: set[str]) -> str:
         elif qty is not None and qty > 0:
             return f"Limited stock. Manage: {MANAGE_URL}"
         else:
-            return "Unknown stock, we'll keep watching."
+            return "We'll keep watching."
 
     # Multiple products
     all_unsub = all(c["key"] in unsub_keys for c in restocked)
@@ -156,6 +156,8 @@ def _footer(restocked: list[dict], unsub_keys: set[str]) -> str:
     if all_unsub:
         return "You've been unsubscribed from these products."
     elif none_unsub:
+        if any(not c.get("inventory_qty") for c in restocked):
+            return "We'll keep watching these products."
         return "We'll keep watching the low inventory products."
     else:
         return "You've been unsubscribed from high-stock items."
@@ -177,9 +179,9 @@ def format_notification(restocked: list[dict], unsub_keys: set[str] | None = Non
         name = sms_name(c["key"], c.get("title", c["key"]))
         url = product_url(c["key"], c.get("handle"))
         qty = c.get("inventory_qty")
-        suffix = _stock_suffix(qty)
+        stock = _stock_phrase(qty)
         footer = _footer(restocked, unsub_keys)
-        return f"{name} in stock{suffix}:\n{url}\n\n{footer}"
+        return f"{name} {stock}:\n{url}\n\n{footer}"
 
     # Multiple products — one line per product
     lines = []
@@ -189,7 +191,7 @@ def format_notification(restocked: list[dict], unsub_keys: set[str] | None = Non
         if qty is not None and qty > 0:
             lines.append(f"{qty}x {name}")
         else:
-            lines.append(name)
+            lines.append(f"{name} - quantity unknown")
 
     footer = _footer(restocked, unsub_keys)
     product_list = "\n".join(lines)

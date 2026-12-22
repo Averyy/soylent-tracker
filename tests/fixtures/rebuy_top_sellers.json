@@ -1,0 +1,121 @@
+{
+  "data": [
+    {
+      "id": 4376580980820,
+      "title": "Soylent drink chocolate",
+      "variants": [
+        {
+          "id": 31289962987604,
+          "title": "Default Title",
+          "inventory_quantity": 1903,
+          "inventory_policy": "deny"
+        }
+      ]
+    },
+    {
+      "id": 7096503009470,
+      "title": "Soylent drink strawberry",
+      "variants": [
+        {
+          "id": 41029987270846,
+          "title": "Default Title",
+          "inventory_quantity": -3,
+          "inventory_policy": "deny"
+        }
+      ]
+    },
+    {
+      "id": 7743618318526,
+      "title": "Soylent Canada Ready-to-Drink Bundle",
+      "variants": [
+        {
+          "id": 43022043578558,
+          "title": "24 Bottles",
+          "inventory_quantity": -203,
+          "inventory_policy": "deny"
+        },
+        {
+          "id": 43022043611326,
+          "title": "36 Bottles",
+          "inventory_quantity": -67,
+          "inventory_policy": "deny"
+        },
+        {
+          "id": 43022043644094,
+          "title": "48 Bottles",
+          "inventory_quantity": -48,
+          "inventory_policy": "deny"
+        }
+      ]
+    },
+    {
+      "id": 4428764872788,
+      "title": "Gift Card",
+      "variants": [
+        {
+          "id": 31498249863252,
+          "title": "$10.00",
+          "inventory_quantity": 0,
+          "inventory_policy": "deny"
+        },
+        {
+          "id": 31498249896020,
+          "title": "$25.00",
+          "inventory_quantity": -2,
+          "inventory_policy": "deny"
+        },
+        {
+          "id": 31498249928788,
+          "title": "$50.00",
+          "inventory_quantity": -9,
+          "inventory_policy": "deny"
+        },
+        {
+          "id": 31498249961556,
+          "title": "$100.00",
+          "inventory_quantity": -73,
+          "inventory_policy": "deny"
+        }
+      ]
+    },
+    {
+      "id": 7226301710526,
+      "title": "Soylent t-shirt",
+      "variants": [
+        {
+          "id": 41431625105598,
+          "title": "XS",
+          "inventory_quantity": 160,
+          "inventory_policy": "deny"
+        },
+        {
+          "id": 41431625171134,
+          "title": "S",
+          "inventory_quantity": 159,
+          "inventory_policy": "deny"
+        },
+        {
+          "id": 41431625203902,
+          "title": "M",
+          "inventory_quantity": 0,
+          "inventory_policy": "deny"
+        },
+        {
+          "id": 41431625269438,
+          "title": "L",
+          "inventory_quantity": 0,
+          "inventory_policy": "deny"
+        },
+        {
+          "id": 41431625334974,
+          "title": "XL",
+          "inventory_quantity": 2,
+          "inventory_policy": "deny"
+        }
+      ]
+    }
+  ],
+  "metadata": {
+    "top_sellers_filled": false
+  }
+}

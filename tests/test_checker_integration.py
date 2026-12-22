@@ -39,6 +39,7 @@ def _redirect_files(monkeypatch, tmp_path):
     # Reset the periodic-full-check timer so each test's first check forces a
     # full page pass deterministically (module global persists across tests).
     monkeypatch.setattr(shopify_mod, "_last_full_check", 0.0)
+    monkeypatch.setattr(shopify_mod, "fetch_inventory", lambda client: {})
 
     users_file.write_text("[]")
 
@@ -85,10 +86,6 @@ def _make_product(pid=1, title="Test Product", handle="test-product",
     }
 
 
-def _page_html(qty: int) -> bytes:
-    return f'<html>gsf_conversion_data = {{ quantity: "{qty}" }}</html>'.encode()
-
-
 # ── Shopify checker tests ──
 
 @patch("lib.soylent_checker.HttpClient")
@@ -127,7 +124,7 @@ def test_check_products_periodic_full_pass_applies_override(mock_notify, MockCli
 
     # Interval already elapsed → force_full → full 200 → page pass detects waitlist
     mod._last_full_check = 0.0
-    with patch("lib.soylent_checker._batch_fetch_quantities", return_value={0: (328, True, True)}):
+    with patch("lib.soylent_checker._batch_fetch_waitlist", return_value={0: (True, True)}):
         check_from = mod.check_products()
 
     state = load_state()
@@ -143,19 +140,16 @@ def test_shopify_detects_new_available_product(mock_notify, MockClient, tmp_path
     from lib.history import load_history
 
     client = MockClient.return_value.__enter__.return_value
-    client.fetch.side_effect = [
-        # products.json
-        _shopify_resp([_make_product()]),
-        # page qty fetch (from _batch_fetch_quantities worker creates its own client)
-    ]
+    client.fetch.return_value = _shopify_resp([_make_product()])
 
-    # Mock the batch fetch to return a quantity
-    with patch("lib.soylent_checker._batch_fetch_quantities", return_value={0: (50, False, True)}):
+    with (patch("lib.soylent_checker._batch_fetch_waitlist", return_value={0: (False, True)}),
+          patch("lib.soylent_checker.fetch_inventory", return_value={100: 50})):
         changes = check_products()
 
     assert len(changes) == 1
     assert changes[0]["available"] is True
     assert changes[0]["key"] == "shopify-ca:1"
+    assert changes[0]["inventory_qty"] == 50
 
     state = load_state()
     assert "shopify-ca:1" in state
@@ -177,7 +171,7 @@ def test_shopify_detects_out_of_stock_transition(mock_notify, MockClient, tmp_pa
     client = MockClient.return_value.__enter__.return_value
     client.fetch.return_value = _shopify_resp([_make_product(available=False)])
 
-    with patch("lib.soylent_checker._batch_fetch_quantities", return_value={}):
+    with patch("lib.soylent_checker._batch_fetch_waitlist", return_value={}):
         changes = check_products()
 
     assert len(changes) == 1
@@ -217,7 +211,7 @@ def test_shopify_no_change_when_status_same(mock_notify, MockClient, tmp_path):
     client = MockClient.return_value.__enter__.return_value
     client.fetch.return_value = _shopify_resp([_make_product(available=False)])
 
-    with patch("lib.soylent_checker._batch_fetch_quantities", return_value={}):
+    with patch("lib.soylent_checker._batch_fetch_waitlist", return_value={}):
         changes = check_products()
 
     assert changes == []
@@ -225,21 +219,54 @@ def test_shopify_no_change_when_status_same(mock_notify, MockClient, tmp_path):
 
 @patch("lib.soylent_checker.HttpClient")
 @patch("lib.soylent_checker.notify_changes")
-def test_shopify_page_qty_override(mock_notify, MockClient, tmp_path):
-    """Product marked available by API but page qty <=0 is overridden to unavailable."""
+def test_shopify_restock_alerts_without_count_when_feed_lacks_variant(mock_notify, MockClient, tmp_path):
     from lib.soylent_checker import check_products
-    from lib.state import load_state
+    from lib.state import load_state, locked_state
+
+    with locked_state() as state:
+        state["shopify-ca:1"] = {"available": False, "title": "Test", "inventory_qty": 7}
 
     client = MockClient.return_value.__enter__.return_value
     client.fetch.return_value = _shopify_resp([_make_product(available=True)])
 
-    # Page says qty is 0
-    with patch("lib.soylent_checker._batch_fetch_quantities", return_value={0: (0, False, True)}):
+    with patch("lib.soylent_checker._batch_fetch_waitlist", return_value={0: (False, True)}):
         changes = check_products()
 
+    assert [(c["key"], c["available"]) for c in changes] == [("shopify-ca:1", True)]
+    assert "inventory_qty" not in changes[0]
     state = load_state()
-    # Should be marked unavailable despite API saying available
-    assert state["shopify-ca:1"]["available"] is False
+    assert state["shopify-ca:1"]["available"] is True
+    assert "inventory_qty" not in state["shopify-ca:1"]
+
+
+@patch("lib.soylent_checker.HttpClient")
+@patch("lib.soylent_checker.notify_changes")
+def test_shopify_counts_match_by_variant(mock_notify, MockClient, tmp_path):
+    from lib.soylent_checker import check_products
+    from lib.state import load_state
+
+    def product(pid, title, sizes):
+        return {**_make_product(pid=pid, title=title), "variants": [
+            {"id": vid, "title": size, "available": available, "price": "9.99"}
+            for vid, size, available in sizes
+        ]}
+
+    client = MockClient.return_value.__enter__.return_value
+    client.fetch.return_value = _shopify_resp([
+        product(1, "Shirt", [(11, "S", True), (12, "M", False), (13, "L", True)]),
+        product(2, "Bundle", [(21, "24 Bottles", True), (22, "36 Bottles", True), (23, "48 Bottles", False)]),
+    ])
+
+    with (patch("lib.soylent_checker._batch_fetch_waitlist", side_effect=lambda tasks: {t[0]: (False, True) for t in tasks}),
+          patch("lib.soylent_checker.no_expand", side_effect=lambda key: key == "shopify-ca:2"),
+          patch("lib.soylent_checker.fetch_inventory", return_value={11: 159, 12: 3, 21: 10, 22: 5, 23: 99})):
+        check_products()
+
+    counts = {key: entry.get("inventory_qty") for key, entry in load_state().items()}
+    assert counts == {
+        "shopify-ca:1:11": 159, "shopify-ca:1:12": None, "shopify-ca:1:13": None,
+        "shopify-ca:2": 15,
+    }
 
 
 @patch("lib.soylent_checker.HttpClient")
@@ -253,7 +280,8 @@ def test_shopify_waitlist_override(mock_notify, MockClient, tmp_path):
     client.fetch.return_value = _shopify_resp([_make_product(available=True)])
 
     # Page has stock but shows the subscriber-only waitlist block
-    with patch("lib.soylent_checker._batch_fetch_quantities", return_value={0: (328, True, True)}):
+    with (patch("lib.soylent_checker._batch_fetch_waitlist", return_value={0: (True, True)}),
+          patch("lib.soylent_checker.fetch_inventory", return_value={100: 328})):
         changes = check_products()
 
     state = load_state()
@@ -278,7 +306,7 @@ def test_shopify_waitlist_cleared_on_restock(mock_notify, MockClient, tmp_path):
     client = MockClient.return_value.__enter__.return_value
     client.fetch.return_value = _shopify_resp([_make_product(available=True)])
 
-    with patch("lib.soylent_checker._batch_fetch_quantities", return_value={0: (300, False, True)}):
+    with patch("lib.soylent_checker._batch_fetch_waitlist", return_value={0: (False, True)}):
         changes = check_products()
 
     assert len(changes) == 1
@@ -306,8 +334,9 @@ def test_shopify_waitlist_preserved_on_fetch_failure(mock_notify, MockClient, tm
     # API still reports available=True (it doesn't know about the theme gate)
     client.fetch.return_value = _shopify_resp([_make_product(available=True)])
 
-    # Page fetch FAILED this cycle: (qty=None, waitlisted=False, fetched=False)
-    with patch("lib.soylent_checker._batch_fetch_quantities", return_value={0: (None, False, False)}):
+    # Page fetch FAILED this cycle: (waitlisted=False, fetched=False)
+    with (patch("lib.soylent_checker._batch_fetch_waitlist", return_value={0: (False, False)}),
+          patch("lib.soylent_checker.fetch_inventory", return_value={100: 328})):
         changes = check_products()
 
     # No spurious change/notification
@@ -321,14 +350,13 @@ def test_shopify_waitlist_preserved_on_fetch_failure(mock_notify, MockClient, tm
 
 @patch("lib.soylent_checker.HttpClient")
 @patch("lib.soylent_checker.notify_changes")
-def test_shopify_qty_override_preserved_on_fetch_failure(mock_notify, MockClient, tmp_path):
-    """Same flap guard for the qty<=0 override: a product held unavailable by a
-    prior page-qty override must not flip to available on a transient fetch
-    failure (the API keeps reporting available)."""
+def test_shopify_unavailable_preserved_on_fetch_failure(mock_notify, MockClient, tmp_path):
+    """Same flap guard without a waitlist flag: an unavailable product must not
+    flip to available while its page can't be read to rule out the waitlist."""
     from lib.soylent_checker import check_products
     from lib.state import locked_state, load_state
 
-    # Seed state: previously held unavailable by qty<=0 override (no waitlist flag)
+    # Seed state: previously unavailable, no waitlist flag
     with locked_state() as state:
         state["shopify-ca:1"] = {"available": False, "title": "Test"}
 
@@ -336,7 +364,7 @@ def test_shopify_qty_override_preserved_on_fetch_failure(mock_notify, MockClient
     client.fetch.return_value = _shopify_resp([_make_product(available=True)])
 
     # Page fetch FAILED this cycle
-    with patch("lib.soylent_checker._batch_fetch_quantities", return_value={0: (None, False, False)}):
+    with patch("lib.soylent_checker._batch_fetch_waitlist", return_value={0: (False, False)}):
         changes = check_products()
 
     assert changes == []
@@ -360,7 +388,7 @@ def test_shopify_stale_variants_cleaned(mock_notify, MockClient, tmp_path):
     client = MockClient.return_value.__enter__.return_value
     client.fetch.return_value = _shopify_resp([_make_product()])
 
-    with patch("lib.soylent_checker._batch_fetch_quantities", return_value={0: (50, False, True)}):
+    with patch("lib.soylent_checker._batch_fetch_waitlist", return_value={0: (False, True)}):
         check_products()
 
     state = load_state()
@@ -380,7 +408,7 @@ def test_shopify_history_recorded(mock_notify, MockClient, tmp_path):
     client = MockClient.return_value.__enter__.return_value
     client.fetch.return_value = _shopify_resp([_make_product()])
 
-    with patch("lib.soylent_checker._batch_fetch_quantities", return_value={0: (50, False, True)}):
+    with patch("lib.soylent_checker._batch_fetch_waitlist", return_value={0: (False, True)}):
         check_products()
 
     history = load_history()
